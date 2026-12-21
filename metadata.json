@@ -1,0 +1,6 @@
+{
+  "name": "Thanh Âm Việt",
+  "description": "Trạm xử lý âm thanh kỹ thuật số thuần Việt chuẩn phòng thu: Local-First, AudioWorklet DSP, kho mẫu âm đa dạng, xuất WAV -14 LUFS và hoạt động ngoại tuyến 100%.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

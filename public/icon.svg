@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="goldGrad" x1="96" y1="80" x2="416" y2="432" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <radialGradient id="bgGlow" cx="50%" cy="46%" r="55%">
+      <stop offset="0%" stop-color="#1E1B16"/>
+      <stop offset="100%" stop-color="#0C0E12"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bgGlow)"/>
+  <rect x="20" y="20" width="472" height="472" rx="98" stroke="url(#goldGrad)" stroke-opacity="0.35" stroke-width="5"/>
+  <circle cx="256" cy="256" r="186" stroke="url(#goldGrad)" stroke-width="7"/>
+  <circle cx="256" cy="256" r="160" stroke="url(#goldGrad)" stroke-opacity="0.55" stroke-width="3" stroke-dasharray="10 10"/>
+  <circle cx="256" cy="256" r="64" stroke="url(#goldGrad)" stroke-width="6"/>
+  <!-- Ngôi sao Trống Đồng -->
+  <polygon points="256,204 268,236 302,226 278,252 306,274 272,274 276,308 256,282 236,308 240,274 206,274 234,252 210,226 244,236" fill="url(#goldGrad)"/>
+  <circle cx="256" cy="256" r="16" fill="#0C0E12" stroke="url(#goldGrad)" stroke-width="4"/>
+  <!-- Sóng âm thanh nổi bật phía trên -->
+  <g stroke="url(#goldGrad)" stroke-width="18" stroke-linecap="round">
+    <line x1="154" y1="154" x2="154" y2="196"/>
+    <line x1="192" y1="126" x2="192" y2="192"/>
+    <line x1="230" y1="102" x2="230" y2="180"/>
+    <line x1="268" y1="88" x2="268" y2="180"/>
+    <line x1="306" y1="116" x2="306" y2="188"/>
+    <line x1="344" y1="146" x2="344" y2="196"/>
+  </g>
+</svg>
