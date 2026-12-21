@@ -2120,7 +2120,7 @@ export default function App() {
         <div className="flex items-center gap-2 min-w-0 flex-1 max-w-[340px]">
           <div className="flex items-center gap-2 shrink-0">
             <img
-              src="/assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png"
+              src={`${import.meta.env.BASE_URL}assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png`}
               alt="Thanh Âm Việt"
               className="w-7 h-7 lg:w-8 lg:h-8 rounded-lg object-cover shrink-0"
             />

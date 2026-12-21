@@ -364,7 +364,7 @@ class ThanhAmAudioEngine {
       this.bypassGateGain.connect(this.masterGain);
 
       try {
-        await this.ctx.audioWorklet.addModule('/worklets/dsp-processor.js');
+        await this.ctx.audioWorklet.addModule(`${import.meta.env.BASE_URL}worklets/dsp-processor.js`);
         this.workletNode = new AudioWorkletNode(this.ctx, 'thanh-am-dsp-processor');
         this.workletNode.port.onmessage = (ev) => {
           if (ev.data?.type === 'meter') {
@@ -1622,7 +1622,7 @@ class ThanhAmAudioEngine {
 
     if (ctx.audioWorklet) {
       try {
-        await ctx.audioWorklet.addModule('/worklets/recorder-processor.js');
+        await ctx.audioWorklet.addModule(`${import.meta.env.BASE_URL}worklets/recorder-processor.js`);
         const workletNode = new AudioWorkletNode(ctx, 'thanh-am-recorder-processor', {
           numberOfInputs: 1,
           numberOfOutputs: 1,

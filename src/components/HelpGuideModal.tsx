@@ -232,7 +232,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({ onClose }) => {
         <div className="flex items-center justify-between gap-3 px-4 md:px-6 py-3.5 border-b border-[#232834] bg-[#161A23] shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <img
-              src="/assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png"
+              src={`${import.meta.env.BASE_URL}assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png`}
               alt="Logo Thanh Âm Việt"
               className="w-8 h-8 rounded-lg object-cover shrink-0"
             />

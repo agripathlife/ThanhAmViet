@@ -6,32 +6,47 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const rawBase = (process.env.VITE_BASE_PATH || '/').trim();
+  const trimmedSlashes = rawBase.replace(/^\/+|\/+$/g, '');
+  const base =
+    rawBase === './' || rawBase === '.'
+      ? './'
+      : trimmedSlashes === ''
+        ? '/'
+        : `/${trimmedSlashes}/`;
+  const logoPath = `${base}assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png`;
+
   return {
+    base,
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png', 'worklets/dsp-processor.js'],
+        includeAssets: [
+          'assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png',
+          'worklets/dsp-processor.js',
+          'worklets/recorder-processor.js',
+        ],
         manifest: {
-          id: '/',
+          id: base,
           name: 'Thanh Âm Việt Studio',
           short_name: 'ThanhÂmViệt',
           description: 'Trạm xử lý âm thanh kỹ thuật số thuần Việt: Local-First, AudioWorklet DSP, hoạt động ngoại tuyến 100%.',
           theme_color: '#0C0E12',
           background_color: '#0C0E12',
           display: 'standalone',
-          start_url: '/',
-          scope: '/',
+          start_url: base,
+          scope: base,
           icons: [
             {
-              src: '/assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png',
+              src: logoPath,
               sizes: '510x510',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png',
+              src: logoPath,
               sizes: '510x510',
               type: 'image/png',
               purpose: 'maskable',
