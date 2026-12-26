@@ -1,11 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  ChevronLeft,
   ChevronRight,
   Download,
   FileCode2,
   FileText,
+  ImageUp,
+  PanelRightOpen,
+  Plus,
   Printer,
+  QrCode,
   ScrollText,
+  Trash2,
   Upload,
   Volume2,
   X,
@@ -17,6 +23,9 @@ import {
   BuocLuongTuHienThi,
   CLEF_HEADER_WIDTH,
   CheDoKhoaNhac,
+  FA_BOTTOM_STEP,
+  SOL_BOTTOM_STEP,
+  STAFF_HALF_STEP,
   STAFF_HEIGHT,
   STAFF_LINE_SPACING,
   SheetMeasureLayout,
@@ -30,6 +39,7 @@ import { audioEngine } from '../audio/audioEngine';
 import { midiSangTenNot } from '../audio/scaleUtils';
 import { xuatClipRaMusicXml } from '../audio/midiFileIO';
 import { taiXuongFile } from '../storage/localStore';
+import { SheetQrExportModal } from './SheetQrExportModal';
 
 interface SheetMusicViewProps {
   tieuDeBai: string;
@@ -40,7 +50,11 @@ interface SheetMusicViewProps {
   synth: BoTongHopSong;
   onCapNhatNotNhac: (notes: NotNhacMidi[]) => void;
   onNhapMidiFile?: (file: File) => void;
+  onNhapMusicXmlFile?: (file: File) => void;
+  onNhapQrImages?: (files: File[]) => void;
   onXuatClipMidi?: () => void;
+  moPdfDoiChieu?: boolean;
+  onTogglePdfDoiChieu?: () => void;
 }
 
 const SOL_TOP_Y = 24;
@@ -120,20 +134,41 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
   synth,
   onCapNhatNotNhac,
   onNhapMidiFile,
+  onNhapMusicXmlFile,
+  onNhapQrImages,
   onXuatClipMidi,
+  moPdfDoiChieu = false,
+  onTogglePdfDoiChieu,
 }) => {
   const [clef, setClef] = useState<CheDoKhoaNhac>('sol');
   const [quantizeStep, setQuantizeStep] = useState<BuocLuongTuHienThi>(0.5);
   const [cheDoA4, setCheDoA4] = useState(true);
+  const [cheDoThemNot, setCheDoThemNot] = useState(false);
+  const [moXuatQrModal, setMoXuatQrModal] = useState(false);
+  const pageRefs = useRef<Map<number, HTMLElement>>(new Map());
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [lyricDraft, setLyricDraft] = useState('');
+  const [draftNotes, setDraftNotes] = useState<NotNhacMidi[] | null>(null);
+  const draftNotesRef = useRef<NotNhacMidi[] | null>(null);
+  draftNotesRef.current = draftNotes;
+  const dragRef = useRef<{
+    noteId: string;
+    startX: number;
+    startY: number;
+    origBeat: number;
+    origMidi: number;
+    lastPreviewMidi: number;
+    moved: boolean;
+  } | null>(null);
+
+  const activeNotes = draftNotes ?? notes;
 
   const sortedSourceNotes = useMemo(
     () =>
-      [...notes].sort(
+      [...activeNotes].sort(
         (a, b) => a.vi_tri_phach - b.vi_tri_phach || a.cao_do_midi - b.cao_do_midi
       ),
-    [notes]
+    [activeNotes]
   );
 
   const selectedSourceNote = useMemo(
@@ -143,27 +178,15 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
 
   const layout = useMemo(
     () =>
-      dungBanNhacSheet(notes, {
+      dungBanNhacSheet(activeNotes, {
         nhipPhach,
         clef,
         quantizeStep,
         cheDoA4,
         maxSystemWidth: A4_CONTENT_WIDTH,
       }),
-    [notes, nhipPhach, clef, quantizeStep, cheDoA4]
+    [activeNotes, nhipPhach, clef, quantizeStep, cheDoA4]
   );
-
-  const chonNot = (seg: SheetNoteSegment) => {
-    const src = sortedSourceNotes.find((n) => n.id === seg.sourceId);
-    if (!src) return;
-    setSelectedNoteId(src.id);
-    setLyricDraft(src.lyric || '');
-    void audioEngine
-      .khoiTao()
-      .then(() =>
-        audioEngine.phatNotSynth(src.cao_do_midi, synth, 0.35, src.luc_bam ?? 0.85)
-      );
-  };
 
   const luuLoiNot = (advanceNext: boolean) => {
     if (!selectedSourceNote) return;
@@ -213,6 +236,72 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
     onCapNhatNotNhac(nextNotes);
   };
 
+  const suaNotDangChon = (patch: (n: NotNhacMidi) => NotNhacMidi, audition = true) => {
+    if (!selectedSourceNote) return;
+    let nextMidi = selectedSourceNote.cao_do_midi;
+    const nextNotes = notes.map((n) => {
+      if (n.id !== selectedSourceNote.id) return n;
+      const updated = patch(n);
+      nextMidi = updated.cao_do_midi;
+      return updated;
+    });
+    onCapNhatNotNhac(nextNotes);
+    if (audition) {
+      void audioEngine
+        .khoiTao()
+        .then(() => audioEngine.phatNotSynth(nextMidi, synth, 0.25, selectedSourceNote.luc_bam ?? 0.85));
+    }
+  };
+
+  const xoaNotDangChon = () => {
+    if (!selectedSourceNote) return;
+    onCapNhatNotNhac(notes.filter((n) => n.id !== selectedSourceNote.id));
+    setSelectedNoteId(null);
+  };
+
+  const themNotTaiKhuong = (
+    e: React.MouseEvent<SVGRectElement>,
+    m: SheetMeasureLayout,
+    staff: 'sol' | 'fa',
+    staffTopY: number
+  ) => {
+    if (!cheDoThemNot && !e.shiftKey) return;
+    e.stopPropagation();
+    const svg = e.currentTarget.ownerSVGElement;
+    if (!svg) return;
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX;
+    pt.y = e.clientY;
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return;
+    const local = pt.matrixTransform(ctm.inverse());
+
+    const bottomStep = staff === 'sol' ? SOL_BOTTOM_STEP : FA_BOTTOM_STEP;
+    const bottomLineY = staffTopY + STAFF_HEIGHT;
+    const diatonicStep = Math.round((bottomLineY - local.y) / STAFF_HALF_STEP) + bottomStep;
+    const DIATONIC_PC = [0, 2, 4, 5, 7, 9, 11];
+    const octave = Math.floor(diatonicStep / 7);
+    const stepInOct = ((diatonicStep % 7) + 7) % 7;
+    const midi = Math.max(24, Math.min(96, (octave + 1) * 12 + DIATONIC_PC[stepInOct]));
+
+    const ratioX = Math.max(0, Math.min(0.95, (local.x - m.x) / Math.max(1, m.width)));
+    const rawBeat = m.startBeat + ratioX * m.durationBeats;
+    const beat = Math.max(0, Math.round(rawBeat / quantizeStep) * quantizeStep);
+
+    const newNote: NotNhacMidi = {
+      id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      cao_do_midi: midi,
+      vi_tri_phach: Number(beat.toFixed(3)),
+      do_dai_phach: Math.max(0.5, quantizeStep),
+      luc_bam: 0.85,
+      voice: staff === 'fa' ? 2 : 1,
+    };
+    onCapNhatNotNhac([...notes, newNote]);
+    setSelectedNoteId(newNote.id);
+    setLyricDraft('');
+    void audioEngine.khoiTao().then(() => audioEngine.phatNotSynth(midi, synth, 0.3, 0.85));
+  };
+
   const xuatMusicXml = () => {
     const xml = xuatClipRaMusicXml(notes, {
       tieuDe: tenClip || tieuDeBai || 'Thanh Âm Việt',
@@ -258,15 +347,72 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
     return (
       <g
         key={seg.segId}
-        onClick={(e) => {
+        onPointerDown={(e) => {
           e.stopPropagation();
-          chonNot(seg);
+          const src = sortedSourceNotes.find((n) => n.id === seg.sourceId);
+          if (!src) return;
+          setSelectedNoteId(src.id);
+          setLyricDraft(src.lyric || '');
+          void audioEngine
+            .khoiTao()
+            .then(() =>
+              audioEngine.phatNotSynth(src.cao_do_midi, synth, 0.25, src.luc_bam ?? 0.85)
+            );
+          dragRef.current = {
+            noteId: src.id,
+            startX: e.clientX,
+            startY: e.clientY,
+            origBeat: src.vi_tri_phach,
+            origMidi: src.cao_do_midi,
+            lastPreviewMidi: src.cao_do_midi,
+            moved: false,
+          };
+          (e.currentTarget as SVGGElement).setPointerCapture(e.pointerId);
         }}
-        className="cursor-pointer group"
+        onPointerMove={(e) => {
+          const drag = dragRef.current;
+          if (!drag || drag.noteId !== seg.sourceId) return;
+          const dx = e.clientX - drag.startX;
+          const dy = e.clientY - drag.startY;
+          if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+            drag.moved = true;
+          }
+          if (!drag.moved) return;
+          const deltaSteps = Math.round(-dy / 7);
+          const nextMidi = Math.max(24, Math.min(96, drag.origMidi + deltaSteps));
+          const deltaBeats = Math.round(dx / 24) * quantizeStep;
+          const nextBeat = Math.max(0, Number((drag.origBeat + deltaBeats).toFixed(3)));
+          if (nextMidi !== drag.lastPreviewMidi) {
+            drag.lastPreviewMidi = nextMidi;
+            void audioEngine
+              .khoiTao()
+              .then(() => audioEngine.phatNotSynth(nextMidi, synth, 0.14, 0.75));
+          }
+          setDraftNotes(
+            notes.map((n) =>
+              n.id === drag.noteId
+                ? { ...n, cao_do_midi: nextMidi, vi_tri_phach: nextBeat }
+                : n
+            )
+          );
+        }}
+        onPointerUp={(e) => {
+          const drag = dragRef.current;
+          if (!drag || drag.noteId !== seg.sourceId) return;
+          if ((e.currentTarget as SVGGElement).hasPointerCapture(e.pointerId)) {
+            (e.currentTarget as SVGGElement).releasePointerCapture(e.pointerId);
+          }
+          if (drag.moved && draftNotesRef.current) {
+            onCapNhatNotNhac(draftNotesRef.current);
+          }
+          setDraftNotes(null);
+          dragRef.current = null;
+        }}
+        className="cursor-grab active:cursor-grabbing group"
       >
         <title>
           {midiSangTenNot(seg.midi, true)}
-          {seg.lyric ? ` · "${seg.lyric}"` : ''} — Bấm để sửa lời hát
+          {seg.lyric ? ` · "${seg.lyric}"` : ''} — Bấm để sửa · Kéo lên/xuống đổi cao độ · Kéo trái/phải dịch nhịp
         </title>
 
         {/* Vùng click rộng để chọn nốt dễ dàng trên cả desktop & cảm ứng */}
@@ -396,6 +542,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
     return (
       <svg
         key={`sys_${sys.systemIndex}`}
+        data-sheet-svg={sys.systemIndex}
         width={cheDoA4 ? A4_CONTENT_WIDTH : Math.max(A4_CONTENT_WIDTH, sys.width + 20)}
         height={sysH}
         viewBox={`0 0 ${cheDoA4 ? A4_CONTENT_WIDTH : Math.max(A4_CONTENT_WIDTH, sys.width + 20)} ${sysH}`}
@@ -463,9 +610,38 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
                 <>
                   {renderKhuong5Dong(m.x, m.width, GRAND_SOL_TOP_Y)}
                   {renderKhuong5Dong(m.x, m.width, GRAND_FA_TOP_Y)}
+                  <rect
+                    x={m.x}
+                    y={GRAND_SOL_TOP_Y - 12}
+                    width={m.width}
+                    height={STAFF_HEIGHT + 24}
+                    fill="transparent"
+                    className={cheDoThemNot ? 'cursor-crosshair' : ''}
+                    onClick={(e) => themNotTaiKhuong(e, m, 'sol', GRAND_SOL_TOP_Y)}
+                  />
+                  <rect
+                    x={m.x}
+                    y={GRAND_FA_TOP_Y - 12}
+                    width={m.width}
+                    height={STAFF_HEIGHT + 24}
+                    fill="transparent"
+                    className={cheDoThemNot ? 'cursor-crosshair' : ''}
+                    onClick={(e) => themNotTaiKhuong(e, m, 'fa', GRAND_FA_TOP_Y)}
+                  />
                 </>
               ) : (
-                renderKhuong5Dong(m.x, m.width, SOL_TOP_Y)
+                <>
+                  {renderKhuong5Dong(m.x, m.width, SOL_TOP_Y)}
+                  <rect
+                    x={m.x}
+                    y={SOL_TOP_Y - 14}
+                    width={m.width}
+                    height={STAFF_HEIGHT + 28}
+                    fill="transparent"
+                    className={cheDoThemNot ? 'cursor-crosshair' : ''}
+                    onClick={(e) => themNotTaiKhuong(e, m, clef, SOL_TOP_Y)}
+                  />
+                </>
               )}
 
               {/* Vạch nhịp kết thúc ô */}
@@ -602,6 +778,56 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCheDoThemNot((v) => !v)}
+            title="Bật để bấm trực tiếp vào khuông nhạc thêm nốt mới (hoặc giữ Shift+Click)"
+            className={`flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              cheDoThemNot
+                ? 'border-[#FFCD00] bg-[#FFCD00] text-[#1C0F0D] font-bold'
+                : 'border-[#2B3140] bg-[#161A23] text-slate-200 hover:border-[#FFCD00]/60'
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Thêm nốt</span>
+          </button>
+
+          {onTogglePdfDoiChieu && (
+            <button
+              type="button"
+              onClick={onTogglePdfDoiChieu}
+              title="Mở khung xem PDF gốc song song để đối chiếu từng ô nhịp"
+              className={`flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                moPdfDoiChieu
+                  ? 'border-[#FFCD00] bg-[#2D2212] text-[#FFCD00]'
+                  : 'border-[#2B3140] bg-[#161A23] text-slate-200 hover:border-[#FFCD00]/60'
+              }`}
+            >
+              <PanelRightOpen className="w-3.5 h-3.5 text-[#FFCD00]" />
+              <span>Đối chiếu PDF</span>
+            </button>
+          )}
+
+          {onNhapMusicXmlFile && (
+            <label
+              title="Nhập tệp MusicXML (.musicxml / .mxl / .xml) đa bè từ Audiveris / MuseScore"
+              className="flex items-center gap-1 rounded-md border border-[#5F744B]/80 bg-[#182418] px-2.5 py-1.5 text-xs font-semibold text-[#C5DBB2] hover:border-[#FFCD00]/60 cursor-pointer whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#FFCD00]" />
+              <span>Nhập XML</span>
+              <input
+                type="file"
+                accept=".musicxml,.mxl,.xml,application/xml"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (f) onNhapMusicXmlFile(f);
+                }}
+                className="hidden"
+              />
+            </label>
+          )}
+
           {onNhapMidiFile && (
             <label
               title="Nhập tệp .mid (kèm lời hát UTF-8 nếu có)"
@@ -640,7 +866,37 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
             className="flex items-center gap-1 rounded-md border border-[#5F744B]/70 bg-[#182018] px-2.5 py-1.5 text-xs font-medium text-[#C5DBB2] hover:border-[#FFCD00]/60 disabled:opacity-40 whitespace-nowrap"
           >
             <FileCode2 className="w-3.5 h-3.5" />
-            <span>MusicXML</span>
+            <span>Xuất XML</span>
+          </button>
+          {onNhapQrImages && (
+            <label
+              title="Nhập 1 hoặc nhiều ảnh bản nhạc có mã QR (.png / .jpg / .webp) — tự ghép trang, không lưu ảnh"
+              className="flex items-center gap-1 rounded-md border border-[#5F744B]/80 bg-[#182418] px-2.5 py-1.5 text-xs font-medium text-[#C5DBB2] hover:border-[#FFCD00]/60 cursor-pointer whitespace-nowrap"
+            >
+              <ImageUp className="w-3.5 h-3.5 text-[#FFCD00]" />
+              <span>Nhập ảnh QR</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                multiple
+                onChange={(e) => {
+                  const files = e.target.files ? Array.from(e.target.files) : [];
+                  e.target.value = '';
+                  if (files.length) onNhapQrImages(files);
+                }}
+                className="hidden"
+              />
+            </label>
+          )}
+          <button
+            type="button"
+            onClick={() => setMoXuatQrModal(true)}
+            disabled={!notes.length}
+            title="Xuất từng trang Sheet A4 thành ảnh PNG kèm mã QR để chia sẻ lên mạng xã hội"
+            className="flex items-center gap-1 rounded-md border border-[#FFCD00]/65 bg-[#252116] px-2.5 py-1.5 text-xs font-semibold text-[#FFCD00] hover:bg-[#FFCD00] hover:text-[#1C0F0D] disabled:opacity-40 whitespace-nowrap transition-colors"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            <span>Xuất ảnh QR</span>
           </button>
           <button
             type="button"
@@ -650,18 +906,18 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
             className="flex items-center gap-1.5 rounded-md bg-[#DA251D] border border-[#FFCD00]/55 px-3 py-1.5 text-xs font-semibold text-[#FFCD00] hover:bg-[#B91C1C] disabled:opacity-40 whitespace-nowrap"
           >
             <Printer className="w-3.5 h-3.5" />
-            <span>In / Xuất PDF A4</span>
+            <span>In / PDF A4</span>
           </button>
         </div>
       </div>
 
-      {/* Thanh biên tập nhanh Lời hát tiếng Việt / Dấu nối / Phân bè cho nốt đang chọn */}
+      {/* Thanh biên tập chính xác nốt đang chọn: vị trí nhịp, độ dài, cao độ, lời Việt, dấu nối & bè */}
       {selectedSourceNote && (
-        <div className="print-hidden flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[#FFCD00]/30 bg-[#1D1B14] shrink-0 text-xs">
-          <span className="font-mono-tabular font-semibold text-[#FFCD00] flex items-center gap-1">
+        <div className="print-hidden flex flex-wrap items-center gap-1.5 px-3 py-2 border-b border-[#FFCD00]/30 bg-[#1D1B14] shrink-0 text-xs">
+          <span className="font-mono-tabular font-semibold text-[#FFCD00] flex items-center gap-1 pr-1">
             {midiSangTenNot(selectedSourceNote.cao_do_midi, true)}
-            <span className="text-slate-400 font-normal">
-              (Phách {selectedSourceNote.vi_tri_phach.toFixed(2)})
+            <span className="text-slate-400 font-normal text-[11px]">
+              (p.{selectedSourceNote.vi_tri_phach.toFixed(2)} · d.{selectedSourceNote.do_dai_phach.toFixed(2)})
             </span>
           </span>
 
@@ -685,8 +941,100 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
             <Volume2 className="w-3.5 h-3.5" />
           </button>
 
+          {/* Dịch vị trí (fix nốt lệch khung) */}
+          <div className="flex items-center gap-0.5 rounded border border-[#2B3140] bg-[#0C0E12] p-0.5" title={`Dịch trái/phải theo bước ${quantizeStep} phách`}>
+            <button
+              type="button"
+              onClick={() =>
+                suaNotDangChon((n) => ({
+                  ...n,
+                  vi_tri_phach: Math.max(0, Number((n.vi_tri_phach - quantizeStep).toFixed(3))),
+                }), false)
+              }
+              className="p-0.5 rounded text-slate-300 hover:text-[#FFCD00] hover:bg-[#1E2430]"
+              title="Dịch sớm hơn"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="text-[10px] text-slate-400 px-1">Nhịp</span>
+            <button
+              type="button"
+              onClick={() =>
+                suaNotDangChon((n) => ({
+                  ...n,
+                  vi_tri_phach: Number((n.vi_tri_phach + quantizeStep).toFixed(3)),
+                }), false)
+              }
+              className="p-0.5 rounded text-slate-300 hover:text-[#FFCD00] hover:bg-[#1E2430]"
+              title="Dịch trễ hơn"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Kéo dài / rút ngắn nhanh */}
+          <div className="flex items-center gap-0.5 rounded border border-[#2B3140] bg-[#0C0E12] p-0.5" title="Đổi trường độ nốt">
+            {[
+              { v: 0.25, label: '1/16' },
+              { v: 0.5, label: '1/8' },
+              { v: 1, label: '1/4' },
+              { v: 1.5, label: '1.5' },
+              { v: 2, label: '1/2' },
+              { v: 4, label: '1' },
+            ].map((d) => (
+              <button
+                key={d.v}
+                type="button"
+                onClick={() => suaNotDangChon((n) => ({ ...n, do_dai_phach: d.v }), false)}
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono-tabular ${
+                  Math.abs(selectedSourceNote.do_dai_phach - d.v) < 0.05
+                    ? 'bg-[#FFCD00] text-[#1C0F0D] font-bold'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {d.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Chỉnh cao độ bán cung / quãng 8 */}
+          <div className="flex items-center gap-0.5 rounded border border-[#2B3140] bg-[#0C0E12] p-0.5">
+            <button
+              type="button"
+              onClick={() => suaNotDangChon((n) => ({ ...n, cao_do_midi: Math.max(24, n.cao_do_midi - 12) }))}
+              className="px-1.5 py-0.5 rounded text-[10px] font-mono-tabular text-slate-300 hover:text-[#FFCD00]"
+              title="Hạ 1 quãng tám"
+            >
+              -8
+            </button>
+            <button
+              type="button"
+              onClick={() => suaNotDangChon((n) => ({ ...n, cao_do_midi: Math.max(24, n.cao_do_midi - 1) }))}
+              className="px-1.5 py-0.5 rounded text-[10px] text-slate-300 hover:text-[#FFCD00]"
+              title="Giảm nửa cung (♭)"
+            >
+              ♭
+            </button>
+            <button
+              type="button"
+              onClick={() => suaNotDangChon((n) => ({ ...n, cao_do_midi: Math.min(96, n.cao_do_midi + 1) }))}
+              className="px-1.5 py-0.5 rounded text-[10px] text-slate-300 hover:text-[#FFCD00]"
+              title="Tăng nửa cung (♯)"
+            >
+              ♯
+            </button>
+            <button
+              type="button"
+              onClick={() => suaNotDangChon((n) => ({ ...n, cao_do_midi: Math.min(96, n.cao_do_midi + 12) }))}
+              className="px-1.5 py-0.5 rounded text-[10px] font-mono-tabular text-slate-300 hover:text-[#FFCD00]"
+              title="Nâng 1 quãng tám"
+            >
+              +8
+            </button>
+          </div>
+
           <form
-            className="flex items-center gap-1.5 flex-1 min-w-[200px] max-w-sm"
+            className="flex items-center gap-1 flex-1 min-w-[160px] max-w-xs"
             onSubmit={(e) => {
               e.preventDefault();
               luuLoiNot(true);
@@ -696,15 +1044,15 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
               type="text"
               value={lyricDraft}
               onChange={(e) => setLyricDraft(e.target.value)}
-              placeholder="Nhập lời hát tiếng Việt..."
-              className="flex-1 rounded border border-[#FFCD00]/50 bg-[#0C0E12] px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-[#FFCD00]"
+              placeholder="Lời hát..."
+              className="flex-1 min-w-0 rounded border border-[#FFCD00]/50 bg-[#0C0E12] px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-[#FFCD00]"
             />
             <button
               type="submit"
               title="Lưu lời & chuyển sang nốt tiếp theo (Enter)"
-              className="flex items-center gap-0.5 rounded bg-[#FFCD00] px-2.5 py-1 text-xs font-semibold text-[#1C0F0D] hover:bg-[#FFD933] whitespace-nowrap"
+              className="flex items-center gap-0.5 rounded bg-[#FFCD00] px-2 py-1 text-[11px] font-semibold text-[#1C0F0D] hover:bg-[#FFD933] whitespace-nowrap"
             >
-              <span>Lưu &amp; tiếp</span>
+              <span>Lưu</span>
               <ChevronRight className="w-3 h-3" />
             </button>
           </form>
@@ -719,7 +1067,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
                 : 'border-[#2B3140] bg-[#14171E] text-slate-300'
             }`}
           >
-            Dấu nối (Tie)
+            Tie
           </button>
 
           <div className="flex items-center gap-0.5 rounded border border-[#2B3140] bg-[#0C0E12] p-0.5">
@@ -728,16 +1076,25 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
                 key={v}
                 type="button"
                 onClick={() => setVoice(v)}
-                className={`px-2 py-0.5 rounded text-[11px] ${
+                className={`px-1.5 py-0.5 rounded text-[10px] ${
                   (selectedSourceNote.voice ?? (selectedSourceNote.cao_do_midi < 60 ? 2 : 1)) === v
                     ? 'bg-[#4B5E3B]/60 text-[#FFCD00] font-semibold'
                     : 'text-slate-400 hover:text-slate-100'
                 }`}
               >
-                Bè {v}
+                B{v}
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={xoaNotDangChon}
+            className="p-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500 hover:text-white"
+            title="Xóa nốt đang chọn"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
 
           <button
             type="button"
@@ -764,6 +1121,11 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
             {layout.pages.map((page) => (
               <div
                 key={`page_${page.pageNumber}`}
+                data-sheet-page={page.pageNumber}
+                ref={(el) => {
+                  if (el) pageRefs.current.set(page.pageNumber, el);
+                  else pageRefs.current.delete(page.pageNumber);
+                }}
                 style={cheDoA4 ? { width: A4_PAGE_WIDTH, minHeight: 1050 } : { minWidth: A4_PAGE_WIDTH }}
                 className="sheet-a4-page bg-white text-[#111827] rounded-sm shadow-2xl px-12 py-10 flex flex-col"
               >
@@ -809,6 +1171,19 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = React.memo(({
           </div>
         )}
       </div>
+
+      <SheetQrExportModal
+        open={moXuatQrModal}
+        onClose={() => setMoXuatQrModal(false)}
+        title={tieuDeBai || tenClip}
+        subtitle={tenClip !== tieuDeBai ? tenClip : undefined}
+        bpm={bpm}
+        timeSignature={nhipPhach}
+        clef={clef}
+        pages={layout.pages}
+        sourceNotes={notes}
+        getPageElement={(pageNumber) => pageRefs.current.get(pageNumber) ?? null}
+      />
     </div>
   );
 });

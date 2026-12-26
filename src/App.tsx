@@ -52,6 +52,14 @@ import { transportClock } from './audio/transportClock';
 import { audioWorkerPool } from './workers/audioWorkerPool';
 import { DANH_MUC_GOI_LOI } from './audio/corePackCatalog';
 import { phanTichTepMidi, xuatClipRaMidi, xuatDuAnRaMidi } from './audio/midiFileIO';
+import { phanTichTepMusicXml } from './audio/musicXmlImport';
+import {
+  MergedSheetResult,
+  ghepCacTrangSheet,
+  giaiMaChuoiQrSheet,
+} from './audio/sheetQrCodec';
+import { quetVaGhepNhieuAnhQr } from './audio/sheetQrScanner';
+import { NHAC_CU_SYNTH_PRESETS } from './audio/instrumentPresets';
 import { tinhBienDoSong } from './audio/soundLibrary';
 import { taoDuAnMau, taoRanhMoi } from './audio/defaultProject';
 import { docDuAnIndexedDB, luuDuAnIndexedDB, luuTepWavOPFS, taiXuongFile, uocLuongDungLuongOPFS } from './storage/localStore';
@@ -181,6 +189,9 @@ export default function App() {
   const touchSwipeXRef = useRef<number | null>(null);
   const projectJsonInputRef = useRef<HTMLInputElement>(null);
   const midiFileInputRef = useRef<HTMLInputElement>(null);
+  const musicXmlFileInputRef = useRef<HTMLInputElement>(null);
+  const qrImageInputRef = useRef<HTMLInputElement>(null);
+  const handledHashQrRef = useRef(false);
   const saveDebounceRef = useRef<number | null>(null);
   const pendingSaveProjectRef = useRef<DuAnThanhAm | null>(null);
   const duAnRef = useRef(duAn);
@@ -439,6 +450,74 @@ export default function App() {
 
       const est = await uocLuongDungLuongOPFS();
       if (mounted) setThongTinLuuTru(est);
+
+      // Tự động nhận bản nhạc nếu người dùng quét mã QR mở link dạng #s=...
+      if (
+        mounted &&
+        !handledHashQrRef.current &&
+        window.location.hash.includes('#s=')
+      ) {
+        handledHashQrRef.current = true;
+        const hashSnapshot = window.location.hash;
+        try {
+          const decoded = await giaiMaChuoiQrSheet(hashSnapshot);
+          if (decoded && mounted) {
+            const merged = ghepCacTrangSheet([decoded]);
+            const stamp = Date.now();
+            const ranhId = `ranh_qr_${stamp}`;
+            const clipId = `sk_qr_${stamp}`;
+            const secPerBeat = 60 / Math.max(30, merged.bpm || 104);
+            const maxEndBeat = merged.notes.reduce(
+              (mx, n) => Math.max(mx, n.vi_tri_phach + n.do_dai_phach),
+              4
+            );
+            const durSec = Math.max(2, Number((maxEndBeat * secPerBeat).toFixed(2)));
+            const newTrack = taoRanhMoi(ranhId, merged.title, '#FFCD00', 'linh_hoat');
+            newTrack.danh_sach_su_kien = [
+              {
+                id: clipId,
+                ten_su_kien:
+                  merged.totalPages > 1
+                    ? `${merged.title} (Trang ${decoded.pageNumber}/${merged.totalPages})`
+                    : merged.title,
+                loai: 'midi',
+                moc_thoi_gian: 0,
+                thoi_luong: durSec,
+                cat_dau: 0,
+                dao_nguoc: false,
+                toc_do_thoi_gian: 1,
+                cao_do_ban_cung: 0,
+                noi_cheo_vao: 0,
+                noi_cheo_ra: 0,
+                am_luong_db: 0,
+                not_nhac: merged.notes,
+              },
+            ];
+            setDuAn((prev) => ({
+              ...prev,
+              nhip_bpm: merged.bpm || prev.nhip_bpm,
+              nhip_phach: merged.timeSignature || prev.nhip_phach,
+              do_dai_giay: Math.max(prev.do_dai_giay, Number((durSec + 2).toFixed(1))),
+              danh_sach_ranh: [...prev.danh_sach_ranh, newTrack],
+            }));
+            setRanhDangChonId(ranhId);
+            setSuKienDangChonId(clipId);
+            setCenterTab('phim_nhac');
+            setMobileTab('phim_nhac');
+            hienThongBao(
+              `Đã nạp từ mã QR: "${merged.title}" (${merged.notes.length} nốt · Trang ${decoded.pageNumber}/${merged.totalPages})`
+            );
+          }
+        } catch {
+          if (mounted) hienThongBao('Liên kết mã QR không hợp lệ hoặc bị cắt cụt.');
+        } finally {
+          window.history.replaceState(
+            null,
+            '',
+            window.location.pathname + window.location.search
+          );
+        }
+      }
     })();
 
     return () => {
@@ -1623,6 +1702,218 @@ export default function App() {
     [duAn.nhip_bpm, ranhDangChon.id, capNhatDuAn, hienThongBao]
   );
 
+  // Nhập MusicXML (.musicxml / .xml / .mxl) đa bè -> mỗi part thành 1 rãnh riêng
+  const xuLyNhapMusicXmlFile = useCallback(
+    async (file: File) => {
+      try {
+        const parsed = await phanTichTepMusicXml(file);
+        const validParts = parsed.parts.filter((p) => p.notes.length > 0);
+        if (validParts.length === 0) {
+          hienThongBao(`Tệp "${file.name}" không chứa nốt nhạc hợp lệ.`);
+          return;
+        }
+        const bpmMoi = parsed.bpm || duAn.nhip_bpm;
+        const secPerBeat = 60 / bpmMoi;
+        const createdTrackIds: string[] = [];
+        const createdClipIds: string[] = [];
+        const baseColors = ['#FFCD00', '#DA251D', '#5F744B', '#38BDF8', '#A78BFA', '#FB923C'];
+        const pickSynthForPart = (name: string, clef: 'sol' | 'fa' | 'treble_8') => {
+          const lower = name.toLowerCase();
+          if (clef === 'fa' || lower.includes('bass') || lower.includes('trầm')) {
+            return NHAC_CU_SYNTH_PRESETS.find((p) => p.id === 'bass_am')?.synth;
+          }
+          if (lower.includes('sao') || lower.includes('flute') || lower.includes('soprano')) {
+            return NHAC_CU_SYNTH_PRESETS.find((p) => p.id === 'sao_truc_hoi')?.synth;
+          }
+          if (lower.includes('alto') || lower.includes('tenor')) {
+            return NHAC_CU_SYNTH_PRESETS.find((p) => p.id === 'dan_tranh_gay')?.synth;
+          }
+          return NHAC_CU_SYNTH_PRESETS.find((p) => p.id === 'piano_phong_thu')?.synth;
+        };
+
+        capNhatDuAn((prev) => {
+          const nextTracks = [...prev.danh_sach_ranh];
+          let maxEnd = prev.do_dai_giay;
+          const stamp = Date.now();
+
+          validParts.forEach((part, idx) => {
+            const durSec = Math.max(2, Number((part.durationBeats * secPerBeat).toFixed(2)));
+            maxEnd = Math.max(maxEnd, durSec + 2);
+            const ranhId = `ranh_xml_${stamp}_${idx}`;
+            const clipId = `sk_xml_${stamp}_${idx}`;
+            createdTrackIds.push(ranhId);
+            createdClipIds.push(clipId);
+
+            const newTrack = taoRanhMoi(
+              ranhId,
+              part.name || `Bè ${idx + 1}`,
+              baseColors[idx % baseColors.length],
+              'linh_hoat'
+            );
+            const matchedSynth = pickSynthForPart(part.name, part.clef);
+            if (matchedSynth) {
+              newTrack.bo_tong_hop = matchedSynth;
+            }
+            const clip: SuKienAmThanh = {
+              id: clipId,
+              ten_su_kien: part.name || parsed.title || file.name.replace(/\.(musicxml|mxl|xml)$/i, ''),
+              loai: 'midi',
+              moc_thoi_gian: 0,
+              thoi_luong: durSec,
+              cat_dau: 0,
+              dao_nguoc: false,
+              toc_do_thoi_gian: 1,
+              cao_do_ban_cung: 0,
+              noi_cheo_vao: 0,
+              noi_cheo_ra: 0,
+              am_luong_db: 0,
+              not_nhac: part.notes,
+            };
+            newTrack.danh_sach_su_kien = [clip];
+            nextTracks.push(newTrack);
+          });
+
+          return {
+            ...prev,
+            nhip_bpm: bpmMoi,
+            nhip_phach: parsed.timeSignature || prev.nhip_phach,
+            do_dai_giay: Number(maxEnd.toFixed(1)),
+            danh_sach_ranh: nextTracks,
+          };
+        });
+
+        if (createdTrackIds[0]) setRanhDangChonId(createdTrackIds[0]);
+        if (createdClipIds[0]) setSuKienDangChonId(createdClipIds[0]);
+
+        const warnText = parsed.warnings.length > 0 ? ` · Lưu ý: ${parsed.warnings[0]}` : '';
+        hienThongBao(
+          `Đã nhập ${validParts.length} bè từ "${file.name}" (${bpmMoi} BPM · ${parsed.timeSignature})${warnText}`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Định dạng không hợp lệ';
+        hienThongBao(`Không thể đọc tệp MusicXML: ${msg}`);
+      }
+    },
+    [duAn.nhip_bpm, capNhatDuAn, hienThongBao]
+  );
+
+  // Nhập 1 hoặc nhiều ảnh bản nhạc có mã QR (tự ghép đa trang theo songId, không lưu ảnh cục bộ)
+  const nhapCacBanNhacTuQr = useCallback(
+    (songs: MergedSheetResult[], failedFiles: string[] = []) => {
+      if (songs.length === 0) {
+        hienThongBao('Không tìm thấy mã QR Thanh Âm Việt hợp lệ trong ảnh vừa chọn.');
+        return;
+      }
+
+      const stamp = Date.now();
+      const createdTrackIds: string[] = [];
+      const createdClipIds: string[] = [];
+      const qrColors = ['#FFCD00', '#DA251D', '#5F744B', '#38BDF8', '#A78BFA'];
+
+      capNhatDuAn((prev) => {
+        const nextTracks = [...prev.danh_sach_ranh];
+        let maxEnd = prev.do_dai_giay;
+        const primary = songs[0];
+        const nextBpm = primary.bpm || prev.nhip_bpm;
+        const nextTime = primary.timeSignature || prev.nhip_phach;
+
+        songs.forEach((song, idx) => {
+          const secPerBeat = 60 / Math.max(30, song.bpm || nextBpm);
+          const maxBeat = song.notes.reduce(
+            (mx, n) => Math.max(mx, n.vi_tri_phach + n.do_dai_phach),
+            4
+          );
+          const durSec = Math.max(2, Number((maxBeat * secPerBeat).toFixed(2)));
+          maxEnd = Math.max(maxEnd, durSec + 2);
+
+          const ranhId = `ranh_qr_${stamp}_${idx}`;
+          const clipId = `sk_qr_${stamp}_${idx}`;
+          createdTrackIds.push(ranhId);
+          createdClipIds.push(clipId);
+
+          const pageTag =
+            song.totalPages > 1
+              ? song.missingPages.length === 0
+                ? ` (${song.totalPages}/${song.totalPages} trang)`
+                : ` (Trang ${song.importedPages.join(', ')}/${song.totalPages})`
+              : '';
+          const trackName = `${song.title || 'Bản nhạc QR'}${pageTag}`;
+          const newTrack = taoRanhMoi(
+            ranhId,
+            trackName,
+            qrColors[idx % qrColors.length],
+            'linh_hoat'
+          );
+          newTrack.danh_sach_su_kien = [
+            {
+              id: clipId,
+              ten_su_kien: trackName,
+              loai: 'midi',
+              moc_thoi_gian: 0,
+              thoi_luong: durSec,
+              cat_dau: 0,
+              dao_nguoc: false,
+              toc_do_thoi_gian: 1,
+              cao_do_ban_cung: 0,
+              noi_cheo_vao: 0,
+              noi_cheo_ra: 0,
+              am_luong_db: 0,
+              not_nhac: song.notes,
+            },
+          ];
+          nextTracks.push(newTrack);
+        });
+
+        return {
+          ...prev,
+          nhip_bpm: nextBpm,
+          nhip_phach: nextTime,
+          do_dai_giay: Number(maxEnd.toFixed(1)),
+          danh_sach_ranh: nextTracks,
+        };
+      });
+
+      if (createdTrackIds[0]) setRanhDangChonId(createdTrackIds[0]);
+      if (createdClipIds[0]) setSuKienDangChonId(createdClipIds[0]);
+      setCenterTab('phim_nhac');
+      setMobileTab('phim_nhac');
+
+      const totalNotes = songs.reduce((s, x) => s + x.notes.length, 0);
+      const missingNotes = songs
+        .filter((x) => x.missingPages.length > 0)
+        .map((x) => `"${x.title}" thiếu trang ${x.missingPages.join(', ')}`);
+      const parts: string[] = [];
+      if (songs.length === 1) {
+        const s = songs[0];
+        parts.push(
+          `Đã nhập "${s.title}" (${s.importedPages.length}/${s.totalPages} trang · ${totalNotes} nốt) — đã bỏ ảnh để nhẹ máy.`
+        );
+      } else {
+        parts.push(
+          `Đã ghép ${songs.length} bản nhạc (${totalNotes} nốt) từ mã QR — đã bỏ ảnh để nhẹ máy.`
+        );
+      }
+      if (missingNotes.length > 0) parts.push(`Lưu ý: ${missingNotes.join('; ')}.`);
+      if (failedFiles.length > 0) parts.push(`Không đọc được QR từ ${failedFiles.length} ảnh.`);
+      hienThongBao(parts.join(' '));
+    },
+    [capNhatDuAn, hienThongBao]
+  );
+
+  const xuLyNhapQrImages = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      hienThongBao(`Đang quét mã QR từ ${files.length} ảnh trong bộ nhớ tạm...`);
+      try {
+        const report = await quetVaGhepNhieuAnhQr(files);
+        nhapCacBanNhacTuQr(report.songs, report.failedFiles);
+      } catch {
+        hienThongBao('Có lỗi khi đọc ảnh QR. Hãy thử ảnh PNG rõ nét hơn.');
+      }
+    },
+    [nhapCacBanNhacTuQr, hienThongBao]
+  );
+
   const xuLyXuatClipMidi = useCallback(() => {
     if (!suKienDangChon || suKienDangChon.loai !== 'midi' || !suKienDangChon.not_nhac?.length) {
       hienThongBao('Hãy chọn một clip MIDI có nốt nhạc để xuất .mid.');
@@ -2251,6 +2542,14 @@ export default function App() {
             onClick: () => midiFileInputRef.current?.click(),
           },
           {
+            label: 'Nhập bản nhạc MusicXML (.musicxml / .mxl)...',
+            onClick: () => musicXmlFileInputRef.current?.click(),
+          },
+          {
+            label: 'Nhập từ ảnh có mã QR (.png / .jpg)...',
+            onClick: () => qrImageInputRef.current?.click(),
+          },
+          {
             label: 'Xuất MIDI đa rãnh (.mid)',
             onClick: xuLyXuatDuAnMidi,
           },
@@ -2440,9 +2739,28 @@ export default function App() {
         if (e.currentTarget === e.target) setIsDraggingProjectFile(false);
       }}
       onDrop={(e) => {
-        const file = e.dataTransfer.files?.[0];
+        const droppedFiles = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
         setIsDraggingProjectFile(false);
-        if (!file) return;
+        if (!droppedFiles.length) return;
+
+        // Ưu tiên gom nhiều ảnh có mã QR để tự ghép đa trang & bỏ ảnh ngay tránh phình bộ nhớ
+        const imageFiles = droppedFiles.filter((f) => {
+          const lower = f.name.toLowerCase();
+          return (
+            f.type.startsWith('image/') ||
+            lower.endsWith('.png') ||
+            lower.endsWith('.jpg') ||
+            lower.endsWith('.jpeg') ||
+            lower.endsWith('.webp')
+          );
+        });
+        if (imageFiles.length > 0 && imageFiles.length === droppedFiles.length) {
+          e.preventDefault();
+          void xuLyNhapQrImages(imageFiles);
+          return;
+        }
+
+        const file = droppedFiles[0];
         const lower = file.name.toLowerCase();
         if (lower.endsWith('.thanham') || lower.endsWith('.json')) {
           e.preventDefault();
@@ -2450,6 +2768,13 @@ export default function App() {
         } else if (lower.endsWith('.mid') || lower.endsWith('.midi')) {
           e.preventDefault();
           void xuLyNhapMidiFile(file);
+        } else if (
+          lower.endsWith('.musicxml') ||
+          lower.endsWith('.mxl') ||
+          lower.endsWith('.xml')
+        ) {
+          e.preventDefault();
+          void xuLyNhapMusicXmlFile(file);
         }
       }}
     >
@@ -2471,12 +2796,37 @@ export default function App() {
         }}
         className="hidden"
       />
+      <input
+        ref={musicXmlFileInputRef}
+        type="file"
+        accept=".musicxml,.mxl,.xml,application/xml,text/xml"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void xuLyNhapMusicXmlFile(f);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+      <input
+        ref={qrImageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        multiple
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          if (files.length) void xuLyNhapQrImages(files);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
 
       {isDraggingProjectFile && (
         <div className="print-hidden pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 border-4 border-dashed border-[#FFCD00] backdrop-blur-xs">
           <div className="rounded-xl bg-[#161A23] border border-[#FFCD00]/60 px-6 py-4 text-center shadow-2xl">
             <p className="text-sm font-bold text-[#FFCD00]">Thả tệp để mở ngay</p>
-            <p className="text-xs text-slate-300 mt-1">Hỗ trợ dự án .thanham, .json hoặc tệp MIDI .mid</p>
+            <p className="text-xs text-slate-300 mt-1">
+              Hỗ trợ dự án .thanham, .json, MIDI .mid, MusicXML hoặc 1–nhiều ảnh bản nhạc có mã QR
+            </p>
           </div>
         </div>
       )}
@@ -3075,6 +3425,8 @@ export default function App() {
                   onDuaHienTaiVaoTimeline={(notes, ten) => duaNotMidiHienTaiVaoTimeline(notes, ten)}
                   onXoaMauDaLuu={xoaMauDaLuu}
                   onNhapMidiFile={(f) => void xuLyNhapMidiFile(f)}
+                  onNhapMusicXmlFile={(f) => void xuLyNhapMusicXmlFile(f)}
+                  onNhapQrImages={(files) => void xuLyNhapQrImages(files)}
                   onXuatClipMidi={xuLyXuatClipMidi}
                 />
               )}
@@ -3356,6 +3708,8 @@ export default function App() {
               onDuaHienTaiVaoTimeline={(notes, ten) => duaNotMidiHienTaiVaoTimeline(notes, ten)}
               onXoaMauDaLuu={xoaMauDaLuu}
               onNhapMidiFile={(f) => void xuLyNhapMidiFile(f)}
+              onNhapMusicXmlFile={(f) => void xuLyNhapMusicXmlFile(f)}
+              onNhapQrImages={(files) => void xuLyNhapQrImages(files)}
               onXuatClipMidi={xuLyXuatClipMidi}
             />
           )}
