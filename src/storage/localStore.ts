@@ -1,12 +1,14 @@
 import { DuAnThanhAm, KhoMauItem, MucLichSu } from '../types/project';
 
 const DB_NAME = 'thanh_am_viet_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PROJECTS = 'du_an';
 const STORE_AUDIO_FALLBACK = 'am_thanh_bo_nho';
 const STORE_CUSTOM_SAMPLES = 'mau_nguoi_dung';
+export const STORE_PROJECTS_INDEX = 'projects_index';
+export const STORE_DISK_HANDLES = 'disk_handles';
 
-function openDB(): Promise<IDBDatabase> {
+export function openThanhAmDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
@@ -20,11 +22,19 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_CUSTOM_SAMPLES)) {
         db.createObjectStore(STORE_CUSTOM_SAMPLES, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(STORE_PROJECTS_INDEX)) {
+        db.createObjectStore(STORE_PROJECTS_INDEX, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_DISK_HANDLES)) {
+        db.createObjectStore(STORE_DISK_HANDLES);
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
+
+const openDB = openThanhAmDB;
 
 export async function luuDuAnIndexedDB(duAn: DuAnThanhAm): Promise<void> {
   try {

@@ -5,6 +5,8 @@ import {
   Cpu,
   FileInput,
   FileOutput,
+  FolderOpen,
+  FolderSync,
   Grid3X3,
   HardDrive,
   Keyboard,
@@ -19,6 +21,7 @@ import {
   Play,
   Redo2,
   Repeat,
+  Save,
   Sliders,
   Square,
   Undo2,
@@ -37,6 +40,12 @@ import {
   RanhAmThanh,
   SuKienAmThanh,
 } from './types/project';
+import {
+  DiskSyncConfig,
+  MissingAssetItem,
+  ProjectTemplateId,
+  RecoveryDraftInfo,
+} from './types/openProjectV2';
 import { MucDanhMucAmThanh } from './types/soundCatalog';
 import { audioEngine } from './audio/audioEngine';
 import { transportClock } from './audio/transportClock';
@@ -47,6 +56,20 @@ import { tinhBienDoSong } from './audio/soundLibrary';
 import { taoDuAnMau, taoRanhMoi } from './audio/defaultProject';
 import { docDuAnIndexedDB, luuDuAnIndexedDB, luuTepWavOPFS, taiXuongFile, uocLuongDungLuongOPFS } from './storage/localStore';
 import { goiAmThanhManager } from './storage/goiAmThanhManager';
+import { diskFolderSync } from './storage/diskFolderSync';
+import {
+  checkRecoveryDraft,
+  clearAutosaveDraft,
+  getActiveProjectId,
+  loadProjectById,
+  openProjectFromFile,
+  readAssetBytesForSync,
+  saveAutosaveDraft,
+  saveWorkingCopy,
+  scanMissingAssets,
+} from './storage/projectRepository';
+import { taoDuAnTuMau } from './storage/projectTemplates';
+import { migrateRawToDuAnThanhAm } from './storage/projectMigrations';
 import { SoundLibraryPanel } from './components/SoundLibraryPanel';
 import { TimelineCanvas } from './components/TimelineCanvas';
 import { PianoRollCanvas } from './components/PianoRollCanvas';
@@ -56,6 +79,9 @@ import { ExportMasterModal, ImportScriptModal } from './components/PipelineModal
 import { HelpGuideModal } from './components/HelpGuideModal';
 import { ModularPacksModal } from './components/ModularPacksModal';
 import { PCPerformanceModal } from './components/PCPerformanceModal';
+import { ProjectHubModal, ProjectHubTab } from './components/ProjectHubModal';
+import { MissingAssetsModal } from './components/MissingAssetsModal';
+import { RecoveryBanner } from './components/RecoveryBanner';
 import { OfflineBanner, PWAInstallButton } from './components/PWAInstallButton';
 import { ContextMenu, ContextMenuState } from './components/ContextMenu';
 import { TopMenuBar, TopMenuGroup } from './components/TopMenuBar';
@@ -102,8 +128,28 @@ export default function App() {
   const [moHuongDan, setMoHuongDan] = useState(false);
   const [moKhoMoRong, setMoKhoMoRong] = useState(false);
   const [moHieuNangPC, setMoHieuNangPC] = useState(false);
+  const [moProjectHub, setMoProjectHub] = useState(false);
+  const [projectHubTab, setProjectHubTab] = useState<ProjectHubTab>('gan_day');
   const [moMenuMobile, setMoMenuMobile] = useState(false);
   const [moDrawerKhoAmMobile, setMoDrawerKhoAmMobile] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [isReadOnlyFuture, setIsReadOnlyFuture] = useState(false);
+  const [recoveryDraft, setRecoveryDraft] = useState<RecoveryDraftInfo | null>(null);
+  const [missingAssets, setMissingAssets] = useState<MissingAssetItem[]>([]);
+  const [moMissingModal, setMoMissingModal] = useState(false);
+  const [isDraggingProjectFile, setIsDraggingProjectFile] = useState(false);
+  const [pendingProjectSwitch, setPendingProjectSwitch] = useState<(() => void) | null>(null);
+  const [diskConfig, setDiskConfig] = useState<DiskSyncConfig>({
+    enabled: false,
+    intervalSec: 30,
+    includeAssets: true,
+    folderName: null,
+    lastSyncAt: null,
+    lastError: null,
+    permission: diskFolderSync.isSupported() ? 'unlinked' : 'unsupported',
+    backupCount: 0,
+  });
+  const [isSyncingDisk, setIsSyncingDisk] = useState(false);
   const [thietBiMidi, setThietBiMidi] = useState<string | null>(null);
   const [thongTinLuuTru, setThongTinLuuTru] = useState({ suDungMB: '0.0', opfsHoTro: true });
   const [ramStats, setRamStats] = useState(() => audioEngine.layThongKeRam());
@@ -118,6 +164,10 @@ export default function App() {
   const [lanLuuCuoi, setLanLuuCuoi] = useState<string>('Tự động lưu cục bộ');
   const [diemTuDongSaoChep, setDiemTuDongSaoChep] = useState<DiemTuDong[] | null>(null);
   const [dangSuaPatternClipId, setDangSuaPatternClipId] = useState<string | null>(null);
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+  const danhMucRef = useRef(danhMuc);
+  danhMucRef.current = danhMuc;
 
   const playRafRef = useRef<number>(0);
   const playStartWallRef = useRef<number>(0);
@@ -165,16 +215,16 @@ export default function App() {
       const toSave = pendingSaveProjectRef.current;
       if (!toSave) return;
       pendingSaveProjectRef.current = null;
-      void luuDuAnIndexedDB(toSave).then(() => {
+      void saveAutosaveDraft(toSave).then(() => {
         const d = new Date();
         setLanLuuCuoi(
-          `Đã tự lưu lúc ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+          `Bản nháp ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
         );
       });
-    }, 500);
+    }, 600);
   }, []);
 
-  // Đẩy dữ liệu chờ lưu xuống IndexedDB ngay khi đóng tab hoặc ẩn trang
+  // Đẩy dữ liệu chờ lưu xuống OPFS/IndexedDB ngay khi đóng tab hoặc ẩn trang + cảnh báo chưa lưu
   useEffect(() => {
     const flushPendingSave = () => {
       if (saveDebounceRef.current !== null) {
@@ -184,16 +234,23 @@ export default function App() {
       if (pendingSaveProjectRef.current) {
         const toSave = pendingSaveProjectRef.current;
         pendingSaveProjectRef.current = null;
-        void luuDuAnIndexedDB(toSave);
+        void saveAutosaveDraft(toSave);
       }
     };
-    window.addEventListener('beforeunload', flushPendingSave);
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      flushPendingSave();
+      if (isDirtyRef.current) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
     const onVis = () => {
       if (document.visibilityState === 'hidden') flushPendingSave();
     };
     document.addEventListener('visibilitychange', onVis);
     return () => {
-      window.removeEventListener('beforeunload', flushPendingSave);
+      window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVis);
       flushPendingSave();
     };
@@ -238,6 +295,7 @@ export default function App() {
         setTuongLai([]);
       }
       setDuAn(next);
+      setIsDirty(true);
       lenLichLuuIndexedDB(next);
     },
     [lenLichLuuIndexedDB]
@@ -313,31 +371,71 @@ export default function App() {
     setRamStats(audioEngine.layThongKeRam());
   }, []);
 
-  // Nạp dữ liệu Local-First (IndexedDB + Chỉ mục 2 tầng) khi khởi động — KHÔNG giải mã trước vào RAM (Lazy Loading)
+  // Nạp dữ liệu Local-First (OPFS v2 + IndexedDB index + Kiểm tra bản nháp khôi phục & quyền thư mục)
   useEffect(() => {
     let mounted = true;
     (async () => {
-      const saved = await docDuAnIndexedDB('du_an_chinh');
-      if (mounted && saved && saved.danh_sach_ranh?.length > 0) {
-        const isOldDefault =
-          saved.ten_du_an === 'Ký Ức Phố Cổ — Master Audio' ||
-          ((!saved.phien_ban || saved.phien_ban === '1.0') &&
-            saved.danh_sach_ranh.some((r) => r.id === 'ranh_nhac_nen'));
-        if (isOldDefault) {
-          const fresh = taoDuAnMau();
-          setDuAn(fresh);
-          setRanhDangChonId(fresh.danh_sach_ranh[0].id);
-          setSuKienDangChonId('sk_clb_cau1');
-          void luuDuAnIndexedDB(fresh);
-        } else {
-          setDuAn(saved);
-          setRanhDangChonId(saved.danh_sach_ranh[0].id);
-          setSuKienDangChonId(saved.danh_sach_ranh[0].danh_sach_su_kien[0]?.id || null);
+      const allCatalog = await goiAmThanhManager.layToanBoDanhMuc();
+      if (mounted) setDanhMuc(allCatalog);
+
+      const activeId = getActiveProjectId();
+      let loaded = activeId ? await loadProjectById(activeId) : null;
+
+      if (!loaded) {
+        const savedLegacy = await docDuAnIndexedDB('du_an_chinh');
+        if (savedLegacy && savedLegacy.danh_sach_ranh?.length > 0) {
+          const isOldDefault =
+            savedLegacy.ten_du_an === 'Ký Ức Phố Cổ — Master Audio' ||
+            ((!savedLegacy.phien_ban || savedLegacy.phien_ban === '1.0') &&
+              savedLegacy.danh_sach_ranh.some((r) => r.id === 'ranh_nhac_nen'));
+          if (isOldDefault) {
+            const fresh = taoDuAnMau();
+            loaded = {
+              duAn: fresh,
+              schemaVersion: fresh.phien_ban,
+              sourceFormat: 'open_json_v2',
+              soMauDaNap: 0,
+              missingAssets: [],
+              isReadOnlyFutureVersion: false,
+              warnings: [],
+            };
+            void saveWorkingCopy(fresh);
+          } else {
+            const mig = migrateRawToDuAnThanhAm(savedLegacy);
+            loaded = {
+              duAn: mig.duAn,
+              schemaVersion: mig.sourceVersion,
+              sourceFormat: mig.sourceFormat,
+              soMauDaNap: 0,
+              missingAssets: await scanMissingAssets(mig.duAn),
+              isReadOnlyFutureVersion: mig.isReadOnlyFutureVersion,
+              warnings: mig.warnings,
+            };
+          }
         }
       }
 
-      const allCatalog = await goiAmThanhManager.layToanBoDanhMuc();
-      if (mounted) setDanhMuc(allCatalog);
+      if (mounted && loaded && loaded.duAn.danh_sach_ranh?.length > 0) {
+        setDuAn(loaded.duAn);
+        setIsReadOnlyFuture(loaded.isReadOnlyFutureVersion);
+        setMissingAssets(loaded.missingAssets);
+        setRanhDangChonId(loaded.duAn.danh_sach_ranh[0].id);
+        setSuKienDangChonId(
+          loaded.duAn.danh_sach_ranh[0].danh_sach_su_kien[1]?.id ||
+            loaded.duAn.danh_sach_ranh[0].danh_sach_su_kien[0]?.id ||
+            null
+        );
+
+        const draft = await checkRecoveryDraft(loaded.duAn.id);
+        if (mounted && draft && draft.saved_at > (loaded.duAn.ngay_cap_nhat || '')) {
+          setRecoveryDraft(draft);
+        }
+      } else if (mounted) {
+        void saveWorkingCopy(duAnRef.current);
+      }
+
+      const dStatus = await diskFolderSync.getStatus();
+      if (mounted) setDiskConfig(dStatus);
 
       const est = await uocLuongDungLuongOPFS();
       if (mounted) setThongTinLuuTru(est);
@@ -1717,41 +1815,249 @@ export default function App() {
     [diemTuDongSaoChep, capNhatDuAn, hienThongBao]
   );
 
-  const luuDuAnRaTepJson = useCallback(() => {
-    const slug =
-      duAn.ten_du_an
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]+/g, '_')
-        .replace(/^_|_$/g, '') || 'du_an_thanh_am';
-    taiXuongFile(JSON.stringify(duAn, null, 2), `${slug}.json`);
-    hienThongBao('Đã lưu tệp dự án .json xuống máy');
-  }, [duAn, hienThongBao]);
+  const layBufferChoId = useCallback(async (maAm: string): Promise<AudioBuffer> => {
+    const res = await audioEngine.napLazyBuffer(maAm, danhMucRef.current);
+    return res.buffer;
+  }, []);
 
-  const moDuAnTuTepJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const parsed = JSON.parse(await file.text()) as DuAnThanhAm;
-      if (!Array.isArray(parsed.danh_sach_ranh) || parsed.danh_sach_ranh.length === 0) {
-        hienThongBao('Tệp JSON không phải định dạng dự án Thanh Âm Việt.');
-        return;
+  const apDungDuAnMoi = useCallback(
+    (
+      nextProj: DuAnThanhAm,
+      opts?: {
+        readOnly?: boolean;
+        missing?: MissingAssetItem[];
+        msg?: string;
       }
+    ) => {
       huyLuuCho();
       setQuaKhu([]);
       setTuongLai([]);
-      setDuAn(parsed);
-      setRanhDangChonId(parsed.danh_sach_ranh[0].id);
-      setSuKienDangChonId(parsed.danh_sach_ranh[0].danh_sach_su_kien[0]?.id || null);
-      void luuDuAnIndexedDB(parsed);
-      hienThongBao(`Đã mở dự án "${parsed.ten_du_an}"`);
-    } catch {
-      hienThongBao('Không thể đọc tệp dự án JSON.');
-    } finally {
-      e.target.value = '';
+      setRecoveryDraft(null);
+      setIsReadOnlyFuture(Boolean(opts?.readOnly));
+      setIsDirty(false);
+      duAnRef.current = nextProj;
+      setDuAn(nextProj);
+      setRanhDangChonId(nextProj.danh_sach_ranh[0]?.id || '');
+      setSuKienDangChonId(
+        nextProj.danh_sach_ranh[0]?.danh_sach_su_kien[1]?.id ||
+          nextProj.danh_sach_ranh[0]?.danh_sach_su_kien[0]?.id ||
+          null
+      );
+      if (opts?.missing) {
+        setMissingAssets(opts.missing);
+        if (opts.missing.length > 0) setMoMissingModal(true);
+      } else {
+        setMissingAssets([]);
+      }
+      if (!opts?.readOnly) {
+        void saveWorkingCopy(nextProj).then(() => {
+          const d = new Date();
+          setLanLuuCuoi(
+            `Đã lưu ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+          );
+        });
+      }
+      if (opts?.msg) hienThongBao(opts.msg);
+    },
+    [huyLuuCho, hienThongBao]
+  );
+
+  const coHoiNeuChuaLuu = useCallback((action: () => void) => {
+    if (isDirtyRef.current) {
+      setPendingProjectSwitch(() => action);
+    } else {
+      action();
     }
+  }, []);
+
+  const moTrungTamDuAn = useCallback((tab: ProjectHubTab = 'gan_day') => {
+    setProjectHubTab(tab);
+    setMoProjectHub(true);
+  }, []);
+
+  const luuNhanhDuAn = useCallback(async () => {
+    if (isReadOnlyFuture) {
+      hienThongBao('Dự án dùng schema tương lai (chế độ Chỉ đọc). Hãy đóng gói bản sao mới.');
+      return;
+    }
+    huyLuuCho();
+    await saveWorkingCopy(duAnRef.current);
+    setIsDirty(false);
+    setRecoveryDraft(null);
+    const d = new Date();
+    const tStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    setLanLuuCuoi(`Đã lưu ${tStr}`);
+    void uocLuongDungLuongOPFS().then(setThongTinLuuTru);
+
+    // Nếu đã cấp quyền thư mục cục bộ → đồng bộ ngay ra ổ đĩa
+    const status = await diskFolderSync.getStatus();
+    if (status.permission === 'granted' && status.enabled) {
+      setIsSyncingDisk(true);
+      try {
+        const res = await diskFolderSync.syncProjectNow(duAnRef.current, {
+          readAssetBytes: (id) => readAssetBytesForSync(id, layBufferChoId),
+        });
+        const nextStatus = await diskFolderSync.getStatus();
+        setDiskConfig(nextStatus);
+        setLanLuuCuoi(`Đã lưu + thư mục ${tStr}`);
+        hienThongBao(`Đã lưu cục bộ & đồng bộ vào "${res.folderName}" (${res.filesWritten} tệp bảo vệ).`);
+        return;
+      } catch {
+        const nextStatus = await diskFolderSync.getStatus();
+        setDiskConfig(nextStatus);
+      } finally {
+        setIsSyncingDisk(false);
+      }
+    }
+    hienThongBao(`Đã lưu nhanh "${duAnRef.current.ten_du_an}" vào OPFS (${tStr}).`);
+  }, [isReadOnlyFuture, huyLuuCho, hienThongBao, layBufferChoId]);
+
+  const dongBoThuMucNgay = useCallback(
+    async (interactive = true) => {
+      setIsSyncingDisk(true);
+      try {
+        const res = await diskFolderSync.syncProjectNow(duAnRef.current, {
+          readAssetBytes: (id) => readAssetBytesForSync(id, layBufferChoId),
+          interactive,
+        });
+        const st = await diskFolderSync.getStatus();
+        setDiskConfig(st);
+        const d = new Date();
+        const tStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+        setLanLuuCuoi(`Thư mục ${tStr}`);
+        if (interactive) {
+          hienThongBao(
+            `Đã ghi "${res.folderName}" (${res.filesWritten} tệp JSON/backup${
+              res.assetsSynced > 0 ? `, +${res.assetsSynced} audio` : ''
+            }).`
+          );
+        }
+      } catch (err) {
+        const st = await diskFolderSync.getStatus();
+        setDiskConfig(st);
+        if (interactive) {
+          hienThongBao(err instanceof Error ? err.message : 'Không thể ghi vào thư mục đã chọn.');
+        }
+      } finally {
+        setIsSyncingDisk(false);
+      }
+    },
+    [layBufferChoId, hienThongBao]
+  );
+
+  // Tự động đồng bộ định kỳ ra thư mục thật (tránh mất dữ liệu khi cúp điện)
+  useEffect(() => {
+    if (!diskConfig.enabled || diskConfig.permission !== 'granted') return;
+    const ms = Math.max(15, diskConfig.intervalSec) * 1000;
+    const timer = window.setInterval(() => {
+      if (isDirtyRef.current || !diskConfig.lastSyncAt) {
+        void dongBoThuMucNgay(false);
+      }
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [diskConfig.enabled, diskConfig.permission, diskConfig.intervalSec, diskConfig.lastSyncAt, dongBoThuMucNgay]);
+
+  const luuDuAnRaTepJson = useCallback(() => {
+    void luuNhanhDuAn();
+  }, [luuNhanhDuAn]);
+
+  const xuLyMoTepDuAn = useCallback(
+    async (file: File) => {
+      try {
+        const result = await openProjectFromFile(file);
+        await dongBoDanhMuc();
+        apDungDuAnMoi(result.duAn, {
+          readOnly: result.isReadOnlyFutureVersion,
+          missing: result.missingAssets,
+          msg: `Đã mở "${result.duAn.ten_du_an}" (v${result.schemaVersion}${
+            result.soMauDaNap > 0 ? `, +${result.soMauDaNap} mẫu OPFS` : ''
+          })${result.warnings.length > 0 ? ` · ${result.warnings[0]}` : ''}`,
+        });
+      } catch (err) {
+        hienThongBao(err instanceof Error ? err.message : 'Không thể mở tệp dự án.');
+      }
+    },
+    [dongBoDanhMuc, apDungDuAnMoi, hienThongBao]
+  );
+
+  const moDuAnTuTepJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    coHoiNeuChuaLuu(() => void xuLyMoTepDuAn(file));
   };
+
+  const taoDuAnTuMauAction = useCallback(
+    (
+      templateId: ProjectTemplateId,
+      opts: { tenDuAn: string; bpm: number; nhipPhach: '4/4' | '3/4' | '6/8' }
+    ) => {
+      const exec = () => {
+        const next = taoDuAnTuMau(templateId, opts);
+        apDungDuAnMoi(next, { msg: `Đã tạo dự án mới "${next.ten_du_an}" (${next.nhip_bpm} BPM)` });
+      };
+      coHoiNeuChuaLuu(exec);
+    },
+    [apDungDuAnMoi, coHoiNeuChuaLuu]
+  );
+
+  const moDuAnGanDay = useCallback(
+    (projectId: string) => {
+      const exec = () => {
+        void loadProjectById(projectId).then((res) => {
+          if (!res) {
+            hienThongBao('Không tìm thấy dữ liệu dự án trong bộ nhớ cục bộ.');
+            return;
+          }
+          apDungDuAnMoi(res.duAn, {
+            readOnly: res.isReadOnlyFutureVersion,
+            missing: res.missingAssets,
+            msg: `Đã mở lại "${res.duAn.ten_du_an}"`,
+          });
+        });
+      };
+      coHoiNeuChuaLuu(exec);
+    },
+    [apDungDuAnMoi, coHoiNeuChuaLuu, hienThongBao]
+  );
+
+  const chonThuMucLuu = useCallback(async () => {
+    try {
+      const st = await diskFolderSync.chooseFolderAndGrant();
+      setDiskConfig(st);
+      hienThongBao(`Đã cấp quyền thư mục "${st.folderName}" — đang ghi bản sao đầu tiên...`);
+      await dongBoThuMucNgay(true);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      hienThongBao(err instanceof Error ? err.message : 'Không thể gắn thư mục lưu.');
+    }
+  }, [dongBoThuMucNgay, hienThongBao]);
+
+  const capQuyenLaiThuMuc = useCallback(async () => {
+    try {
+      const st = await diskFolderSync.requestPermissionAgain();
+      setDiskConfig(st);
+      if (st.permission === 'granted') {
+        hienThongBao(`Đã cấp lại quyền ghi cho "${st.folderName}".`);
+        await dongBoThuMucNgay(true);
+      }
+    } catch (err) {
+      hienThongBao(err instanceof Error ? err.message : 'Không thể cấp lại quyền thư mục.');
+    }
+  }, [dongBoThuMucNgay, hienThongBao]);
+
+  const napTuThuMucLienKet = useCallback(async () => {
+    const found = await diskFolderSync.loadLatestFromLinkedFolder(duAnRef.current.id);
+    if (!found) {
+      hienThongBao('Không tìm thấy tệp dự án hợp lệ trong thư mục liên kết.');
+      return;
+    }
+    const missing = await scanMissingAssets(found);
+    apDungDuAnMoi(found, {
+      missing,
+      msg: `Đã nạp bản mới nhất từ thư mục "${diskConfig.folderName}".`,
+    });
+  }, [apDungDuAnMoi, diskConfig.folderName, hienThongBao]);
 
   const saoChepClipDangChon = useCallback(() => {
     if (!suKienDangChonId) return;
@@ -1812,6 +2118,16 @@ export default function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         togglePhat();
+      } else if (mod && k === 's') {
+        e.preventDefault();
+        if (e.shiftKey) moTrungTamDuAn('dong_goi');
+        else void luuNhanhDuAn();
+      } else if (mod && k === 'o') {
+        e.preventDefault();
+        moTrungTamDuAn('gan_day');
+      } else if (mod && k === 'n') {
+        e.preventDefault();
+        moTrungTamDuAn('tao_moi');
       } else if (mod && k === 'z') {
         e.preventDefault();
         if (e.shiftKey) lamLai();
@@ -1869,6 +2185,8 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [
     togglePhat,
+    luuNhanhDuAn,
+    moTrungTamDuAn,
     hoanTac,
     lamLai,
     suKienDangChonId,
@@ -1889,30 +2207,43 @@ export default function App() {
         label: 'Tệp',
         items: [
           {
-            label: 'Nạp bản mẫu: Cháu Lên Ba (Full)',
-            onClick: () => {
-              const mau = taoDuAnMau();
-              huyLuuCho();
-              setQuaKhu([]);
-              setTuongLai([]);
-              setDuAn(mau);
-              setRanhDangChonId(mau.danh_sach_ranh[0].id);
-              setSuKienDangChonId(
-                mau.danh_sach_ranh[0]?.danh_sach_su_kien[1]?.id ||
-                  mau.danh_sach_ranh[0]?.danh_sach_su_kien[0]?.id ||
-                  null
-              );
-              void luuDuAnIndexedDB(mau);
-              hienThongBao('Đã nạp bản mẫu đầy đủ: Cháu Lên Ba (104 BPM)');
-            },
+            label: 'Tạo dự án mới (Mẫu)...',
+            shortcut: 'Ctrl+N',
+            onClick: () => moTrungTamDuAn('tao_moi'),
           },
           {
-            label: 'Mở dự án (.json)...',
+            label: 'Mở dự án / Gần đây...',
+            shortcut: 'Ctrl+O',
+            onClick: () => moTrungTamDuAn('gan_day'),
+          },
+          {
+            label: 'Lưu nhanh dự án',
+            shortcut: 'Ctrl+S',
+            onClick: () => void luuNhanhDuAn(),
+          },
+          {
+            label: 'Lưu bản sao / Đóng gói .thanham...',
+            shortcut: 'Ctrl+Shift+S',
+            onClick: () => moTrungTamDuAn('dong_goi'),
+          },
+          {
+            label: 'Thư mục tự lưu định kỳ (Chống cúp điện)...',
+            onClick: () => moTrungTamDuAn('dong_bo_thu_muc'),
+          },
+          {
+            label: 'Mở tệp nhanh (.thanham / .json)...',
+            separatorBefore: true,
             onClick: () => projectJsonInputRef.current?.click(),
           },
           {
-            label: 'Lưu dự án (.json)',
-            onClick: luuDuAnRaTepJson,
+            label: 'Nạp bản mẫu: Cháu Lên Ba (Full)',
+            onClick: () =>
+              coHoiNeuChuaLuu(() => {
+                const mau = taoDuAnMau();
+                apDungDuAnMoi(mau, {
+                  msg: 'Đã nạp bản mẫu đầy đủ: Cháu Lên Ba (104 BPM)',
+                });
+              }),
           },
           {
             label: 'Nhập tệp MIDI chuẩn (.mid)...',
@@ -1933,7 +2264,7 @@ export default function App() {
             onClick: () => setMoExportModal(true),
           },
           {
-            label: 'Kho Gói Mở Rộng & Đóng gói .thanham',
+            label: 'Kho Gói Mở Rộng OPFS & .zip',
             separatorBefore: true,
             onClick: () => setMoKhoMoRong(true),
           },
@@ -2078,7 +2409,10 @@ export default function App() {
       mixerThuGon,
       hoanTac,
       lamLai,
-      luuDuAnRaTepJson,
+      moTrungTamDuAn,
+      luuNhanhDuAn,
+      coHoiNeuChuaLuu,
+      apDungDuAnMoi,
       xuLyXuatDuAnMidi,
       themRanhMoi,
       nhanDoiRanh,
@@ -2094,11 +2428,35 @@ export default function App() {
   );
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0C0E12] text-[#ECEFF4] overflow-hidden sheet-print-host">
+    <div
+      className="h-screen w-screen flex flex-col bg-[#0C0E12] text-[#ECEFF4] overflow-hidden sheet-print-host relative"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          if (!isDraggingProjectFile) setIsDraggingProjectFile(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDraggingProjectFile(false);
+      }}
+      onDrop={(e) => {
+        const file = e.dataTransfer.files?.[0];
+        setIsDraggingProjectFile(false);
+        if (!file) return;
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.thanham') || lower.endsWith('.json')) {
+          e.preventDefault();
+          coHoiNeuChuaLuu(() => void xuLyMoTepDuAn(file));
+        } else if (lower.endsWith('.mid') || lower.endsWith('.midi')) {
+          e.preventDefault();
+          void xuLyNhapMidiFile(file);
+        }
+      }}
+    >
       <input
         ref={projectJsonInputRef}
         type="file"
-        accept=".json,application/json"
+        accept=".thanham,.zip,.json,application/json,application/zip"
         onChange={moDuAnTuTepJson}
         className="hidden"
       />
@@ -2114,10 +2472,19 @@ export default function App() {
         className="hidden"
       />
 
+      {isDraggingProjectFile && (
+        <div className="print-hidden pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 border-4 border-dashed border-[#FFCD00] backdrop-blur-xs">
+          <div className="rounded-xl bg-[#161A23] border border-[#FFCD00]/60 px-6 py-4 text-center shadow-2xl">
+            <p className="text-sm font-bold text-[#FFCD00]">Thả tệp để mở ngay</p>
+            <p className="text-xs text-slate-300 mt-1">Hỗ trợ dự án .thanham, .json hoặc tệp MIDI .mid</p>
+          </div>
+        </div>
+      )}
+
       {/* THANH ĐIỀU KHIỂN TRÊN CÙNG (PC Studio Bar + Compact Mobile Bar) */}
       <header className="print-hidden h-12 lg:h-13 shrink-0 border-b border-[#232834] bg-[#12151C] px-2.5 lg:px-3 flex items-center justify-between gap-2 min-w-0">
         {/* Khu vực 1: Thương hiệu & Tên dự án co giãn linh hoạt */}
-        <div className="flex items-center gap-2 min-w-0 flex-1 max-w-[340px]">
+        <div className="flex items-center gap-2 min-w-0 flex-1 max-w-[360px]">
           <div className="flex items-center gap-2 shrink-0">
             <img
               src={`${import.meta.env.BASE_URL}assets/aistudio/B__bi_u_t__ng_Thanh__m_Vi_t_r_c_r__e2c119d0.png`}
@@ -2129,16 +2496,24 @@ export default function App() {
             </span>
           </div>
 
-          <input
-            type="text"
-            value={duAn.ten_du_an}
-            onChange={(e) =>
-              capNhatDuAn((prev) => ({ ...prev, ten_du_an: e.target.value }), false)
-            }
-            aria-label="Tên dự án"
-            title={duAn.ten_du_an}
-            className="hidden sm:block flex-1 min-w-0 bg-transparent border border-transparent hover:border-[#2A3140] focus:border-[#FFCD00]/60 focus:bg-[#0C0E12] rounded px-2 py-1 text-xs font-medium text-slate-200 truncate focus:outline-none"
-          />
+          <div className="hidden sm:flex items-center gap-1 flex-1 min-w-0">
+            {isDirty && (
+              <span
+                title="Có thay đổi chưa lưu"
+                className="w-2 h-2 rounded-full bg-[#FFCD00] shrink-0"
+              />
+            )}
+            <input
+              type="text"
+              value={duAn.ten_du_an}
+              onChange={(e) =>
+                capNhatDuAn((prev) => ({ ...prev, ten_du_an: e.target.value }), false)
+              }
+              aria-label="Tên dự án"
+              title={duAn.ten_du_an}
+              className="flex-1 min-w-0 bg-transparent border border-transparent hover:border-[#2A3140] focus:border-[#FFCD00]/60 focus:bg-[#0C0E12] rounded px-2 py-1 text-xs font-medium text-slate-200 truncate focus:outline-none"
+            />
+          </div>
         </div>
 
         {/* Khu vực 2: Bộ Điều Khiển Transport (Phát / Dừng / Lặp / Ghi / Timecode / BPM) */}
@@ -2279,6 +2654,36 @@ export default function App() {
           </button>
 
           <button
+            onClick={() => moTrungTamDuAn('dong_bo_thu_muc')}
+            title="Quản lý dự án & tự lưu định kỳ ra thư mục thật (chống mất dữ liệu khi cúp điện)"
+            className={`hidden lg:flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              diskConfig.permission === 'granted' && diskConfig.enabled
+                ? 'border-[#6E8758] bg-[#4B5E3B]/30 text-[#D4E8C4] hover:bg-[#4B5E3B]/45'
+                : diskConfig.permission === 'prompt'
+                  ? 'border-[#FFCD00]/65 bg-[#312312] text-[#FFCD00] hover:bg-[#402E17]'
+                  : 'border-[#2B3140] bg-[#161A23] text-slate-200 hover:border-[#FFCD00]/60'
+            }`}
+          >
+            {diskConfig.permission === 'granted' && diskConfig.enabled ? (
+              <FolderSync className="w-3.5 h-3.5 text-[#9FC084]" />
+            ) : (
+              <FolderOpen className="w-3.5 h-3.5 text-[#FFCD00]" />
+            )}
+            <span>
+              {diskConfig.permission === 'prompt' ? 'Cấp quyền lưu' : 'Dự án'}
+            </span>
+          </button>
+
+          <button
+            onClick={() => void luuNhanhDuAn()}
+            title="Lưu nhanh dự án (Ctrl+S)"
+            className="hidden xl:flex items-center gap-1 rounded-md border border-[#2B3140] bg-[#161A23] px-2 py-1.5 text-xs font-medium text-slate-200 hover:border-[#8BA872] hover:text-[#C5DBB2] transition-colors whitespace-nowrap"
+          >
+            <Save className="w-3.5 h-3.5 text-[#8BA872]" />
+            <span>Lưu</span>
+          </button>
+
+          <button
             onClick={() => setMoKhoMoRong(true)}
             title="Quản lý Gói Mở Rộng, Thư mục cá nhân & Đóng gói .thanham"
             className="hidden lg:flex items-center gap-1.5 rounded-md border border-[#5F744B]/60 bg-[#4B5E3B]/20 px-2.5 py-1.5 text-xs font-medium text-[#C5DBB2] hover:border-[#8BA872] hover:bg-[#4B5E3B]/35 transition-colors whitespace-nowrap"
@@ -2331,6 +2736,40 @@ export default function App() {
       <div className="print-hidden">
         <TopMenuBar groups={menuGroups} autoSaveText={lanLuuCuoi} />
       </div>
+
+      {/* Banner khôi phục bản nháp sau sự cố / cúp điện */}
+      {recoveryDraft && (
+        <RecoveryBanner
+          draft={recoveryDraft}
+          onRestore={() => {
+            const draftProj = recoveryDraft.du_an;
+            setRecoveryDraft(null);
+            apDungDuAnMoi(draftProj, {
+              msg: `Đã khôi phục bản nháp "${draftProj.ten_du_an}".`,
+            });
+          }}
+          onDismiss={() => {
+            void clearAutosaveDraft(recoveryDraft.project_id);
+            setRecoveryDraft(null);
+          }}
+        />
+      )}
+
+      {/* Thanh cảnh báo nếu có tệp âm thanh bị thiếu */}
+      {missingAssets.length > 0 && !moMissingModal && (
+        <div className="print-hidden flex items-center justify-between gap-2 px-3 py-1.5 bg-[#2A1D12] border-b border-[#FFCD00]/40 text-xs">
+          <span className="text-[#FFCD00] truncate">
+            Thiếu {missingAssets.length} tệp âm thanh gốc trong kho OPFS cục bộ.
+          </span>
+          <button
+            type="button"
+            onClick={() => setMoMissingModal(true)}
+            className="rounded px-2 py-0.5 bg-[#FFCD00] text-[#1C0F0D] font-bold hover:bg-[#FFD933] shrink-0"
+          >
+            Xem &amp; tìm lại
+          </button>
+        </div>
+      )}
 
       {/* Thông báo thao tác nổi gọn nhẹ */}
       {thongBaoNhanh && (
@@ -3210,6 +3649,19 @@ export default function App() {
               <button
                 onClick={() => {
                   setMoMenuMobile(false);
+                  moTrungTamDuAn('gan_day');
+                }}
+                className="min-h-[48px] rounded-lg border border-[#FFCD00]/45 bg-[#221A14] px-4 text-left flex items-center justify-between text-xs font-semibold text-[#FFCD00]"
+              >
+                <span className="flex items-center gap-2.5">
+                  <FolderOpen className="w-4 h-4 text-[#FFCD00]" />
+                  <span>Quản lý Dự án, Tạo mới &amp; Đóng gói .thanham</span>
+                </span>
+              </button>
+
+              <button
+                onClick={() => {
+                  setMoMenuMobile(false);
                   setMoKhoMoRong(true);
                 }}
                 className="min-h-[48px] rounded-lg border border-[#2B3140] bg-[#161A23] px-4 text-left flex items-center justify-between text-xs font-semibold text-slate-100"
@@ -3346,6 +3798,103 @@ export default function App() {
                   }))
                 }
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Trung tâm Quản lý Dự án & Thư mục tự lưu chống cúp điện */}
+      {moProjectHub && (
+        <ProjectHubModal
+          duAnHienTai={duAn}
+          isDirty={isDirty}
+          initialTab={projectHubTab}
+          diskConfig={diskConfig}
+          isSyncingDisk={isSyncingDisk}
+          layBufferChoId={layBufferChoId}
+          onClose={() => setMoProjectHub(false)}
+          onCreateFromTemplate={taoDuAnTuMauAction}
+          onOpenRecent={moDuAnGanDay}
+          onOpenFile={(file) => coHoiNeuChuaLuu(() => void xuLyMoTepDuAn(file))}
+          onQuickSave={() => void luuNhanhDuAn()}
+          onChooseDiskFolder={() => void chonThuMucLuu()}
+          onRequestDiskPermission={() => void capQuyenLaiThuMuc()}
+          onSyncDiskNow={() => void dongBoThuMucNgay(true)}
+          onUpdateDiskSettings={(patch) => {
+            const next = diskFolderSync.updateSettings(patch);
+            setDiskConfig(next);
+          }}
+          onUnlinkDiskFolder={() => {
+            void diskFolderSync.unlinkFolder().then((st) => {
+              setDiskConfig(st);
+              hienThongBao('Đã gỡ liên kết thư mục lưu tự động.');
+            });
+          }}
+          onLoadFromDiskFolder={() => void napTuThuMucLienKet()}
+          onExportMidi={xuLyXuatDuAnMidi}
+          onOpenExportModal={() => setMoExportModal(true)}
+          onThongBao={hienThongBao}
+        />
+      )}
+
+      {/* Báo cáo thiếu tệp âm thanh & khôi phục đường dẫn (Relocate) */}
+      {moMissingModal && (
+        <MissingAssetsModal
+          items={missingAssets}
+          onClose={() => setMoMissingModal(false)}
+          onRelocated={(assetId) => {
+            setMissingAssets((prev) => prev.filter((item) => item.asset_id !== assetId));
+            void dongBoDanhMuc();
+          }}
+          onThongBao={hienThongBao}
+        />
+      )}
+
+      {/* Xác nhận khi chuyển/tạo dự án mà còn thay đổi chưa lưu */}
+      {pendingProjectSwitch && (
+        <div
+          onClick={() => setPendingProjectSwitch(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-[#FFCD00]/55 bg-[#141820] p-4 space-y-3 shadow-2xl"
+          >
+            <h3 className="text-sm font-bold text-[#FFCD00]">Dự án hiện tại có thay đổi chưa lưu</h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Bạn muốn lưu nhanh <strong className="text-white">{duAn.ten_du_an}</strong> trước khi chuyển sang dự án khác hay bỏ thay đổi?
+            </p>
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingProjectSwitch(null)}
+                className="rounded-md border border-[#2F3748] bg-[#1A202B] px-3 py-1.5 text-xs text-slate-200 hover:text-white"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = pendingProjectSwitch;
+                  setPendingProjectSwitch(null);
+                  setIsDirty(false);
+                  fn();
+                }}
+                className="rounded-md border border-[#DA251D]/60 bg-[#2C1414] px-3 py-1.5 text-xs font-semibold text-red-200 hover:bg-[#3A1919]"
+              >
+                Bỏ thay đổi
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = pendingProjectSwitch;
+                  setPendingProjectSwitch(null);
+                  void luuNhanhDuAn().then(() => fn());
+                }}
+                className="rounded-md bg-[#FFCD00] px-3 py-1.5 text-xs font-bold text-[#1C0F0D] hover:bg-[#FFD933]"
+              >
+                Lưu rồi tiếp tục
+              </button>
             </div>
           </div>
         </div>

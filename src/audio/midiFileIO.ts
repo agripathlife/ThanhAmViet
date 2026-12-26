@@ -310,8 +310,16 @@ export function xuatDuAnRaMidi(duAn: DuAnThanhAm): Uint8Array {
   const beatsPerSec = bpm / 60;
   const chunks: Uint8Array[] = [];
 
-  // Track 0: Tempo / Project title track
-  chunks.push(encodeTrackChunk(duAn.ten_du_an || 'Thanh Am Viet', [], bpm));
+  // Track 0: Tempo / Project title + Markers (0xFF 0x06) cho tương thích DAW
+  const markerEvents: Array<{ tick: number; bytes: number[] }> = [];
+  (duAn.the_danh_dau_sfx || []).forEach((mk) => {
+    const label = (mk.ten_the || '').trim();
+    if (!label) return;
+    const tick = Math.max(0, Math.round(mk.moc_thoi_gian * beatsPerSec * DEFAULT_PPQN));
+    const mBytes = Array.from(encoder.encode(label));
+    markerEvents.push({ tick, bytes: [0xff, 0x06, ...writeVLQ(mBytes.length), ...mBytes] });
+  });
+  chunks.push(encodeTrackChunk(duAn.ten_du_an || 'Thanh Am Viet', markerEvents, bpm));
 
   let chIdx = 0;
   duAn.danh_sach_ranh.forEach((ranh) => {

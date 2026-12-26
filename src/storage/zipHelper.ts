@@ -115,6 +115,15 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(res);
 }
 
+const MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024; // 512 MB guard chống zip bomb
+
+function isSafeZipPath(entryPath: string): boolean {
+  const normalized = entryPath.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) return false;
+  const parts = normalized.split('/');
+  return !parts.some((p) => p === '..');
+}
+
 export async function giaiNenFileZip(buffer: ArrayBuffer): Promise<ZipEntryOutput[]> {
   const view = new DataView(buffer);
   const bytes = new Uint8Array(buffer);
@@ -135,24 +144,39 @@ export async function giaiNenFileZip(buffer: ArrayBuffer): Promise<ZipEntryOutpu
 
   const totalEntries = view.getUint16(eocdOffset + 10, true);
   let cdOffset = view.getUint32(eocdOffset + 16, true);
+  let totalUncompressed = 0;
 
   for (let idx = 0; idx < totalEntries; idx++) {
-    if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
+    if (cdOffset + 46 > bytes.length || view.getUint32(cdOffset, true) !== 0x02014b50) break;
     const method = view.getUint16(cdOffset + 10, true);
+    const expectedCrc = view.getUint32(cdOffset + 16, true);
     const compSize = view.getUint32(cdOffset + 20, true);
+    const uncompSize = view.getUint32(cdOffset + 24, true);
     const nameLen = view.getUint16(cdOffset + 28, true);
     const extraLen = view.getUint16(cdOffset + 30, true);
     const commentLen = view.getUint16(cdOffset + 32, true);
     const localOffset = view.getUint32(cdOffset + 42, true);
 
-    const path = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    const path = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen)).replace(/\\/g, '/');
     cdOffset += 46 + nameLen + extraLen + commentLen;
 
     if (path.endsWith('/')) continue; // Skip folders
+    if (!isSafeZipPath(path)) {
+      throw new Error(`Tệp nén chứa đường dẫn không an toàn: "${path}".`);
+    }
+    if (totalUncompressed + uncompSize > MAX_UNCOMPRESSED_BYTES) {
+      throw new Error('Gói dự án vượt quá giới hạn giải nén an toàn (512 MB).');
+    }
+    if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) {
+      throw new Error(`Cấu trúc tệp nén bị hỏng tại "${path}".`);
+    }
 
     const lNameLen = view.getUint16(localOffset + 26, true);
     const lExtraLen = view.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    if (dataStart + compSize > bytes.length) {
+      throw new Error(`Dữ liệu bị cắt cụt tại "${path}".`);
+    }
     const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
 
     let outData: Uint8Array;
@@ -162,6 +186,14 @@ export async function giaiNenFileZip(buffer: ArrayBuffer): Promise<ZipEntryOutpu
       outData = await inflateRawBytes(rawSlice);
     } else {
       continue;
+    }
+
+    totalUncompressed += outData.byteLength;
+    if (totalUncompressed > MAX_UNCOMPRESSED_BYTES) {
+      throw new Error('Dung lượng giải nén thực tế vượt quá giới hạn an toàn (512 MB).');
+    }
+    if (expectedCrc !== 0 && crc32(outData) !== expectedCrc) {
+      throw new Error(`Tệp "${path}" bị lỗi dữ liệu (sai mã kiểm tra CRC-32).`);
     }
 
     results.push({ path, data: outData });
